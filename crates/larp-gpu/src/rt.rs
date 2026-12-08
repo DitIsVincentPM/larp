@@ -201,7 +201,7 @@ fn ready() -> Option<&'static Ready> {
     READY
         .get_or_init(|| {
             let r = make_ready();
-            if r.is_none() {
+            if r.is_none() && off().is_none() {
                 tracing::warn!(
                     "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
                      dispatches of the programs translated with host queries are dropped"
@@ -217,8 +217,53 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// `LARP_RT=0`: what a translated query binds while host ray tracing is off on purpose ([`Off`]).
+static OFF: OnceLock<Option<Off>> = OnceLock::new();
+
+/// Host ray tracing off by `LARP_RT=0`: no structure is built and no positions' pool is made,
+/// but the programs translated with host queries still run. Every structure view, root or in the
+/// view heap, is the empty top level (every ray misses: the title's own miss path, as for a view
+/// with no host structure when ray tracing is on), and the positions' and counters' root UAVs are
+/// small buffers of ours (an instance array of the empty top level is never read).
+struct Off {
+    empty: ID3D12Resource,
+    counts: ID3D12Resource,
+    /// Stands for the pool and every instance array: [`NONE`] in every dword.
+    pool: ID3D12Resource,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Off {}
+// SAFETY: as above.
+unsafe impl Sync for Off {}
+
+/// [`Off`] if it is made (by [`make_ready`] under `LARP_RT=0`).
+fn off() -> Option<&'static Off> {
+    OFF.get().and_then(Option::as_ref)
+}
+
+/// [`Off`]'s buffers and the empty top level.
+fn make_off(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<Off> {
+    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(COUNTS_DWORDS) * 4)?;
+    crate::host::name(&counts, || "host ray tracing off: counts".into());
+    // SAFETY: the mapping of a buffer of that many bytes.
+    unsafe { std::ptr::write_bytes(data, 0, COUNTS_DWORDS as usize * 4) };
+    const POOL_OFF: usize = 64 << 10;
+    let (pool, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, POOL_OFF as u64)?;
+    crate::host::name(&pool, || "host ray tracing off: no positions".into());
+    // SAFETY: as above; every dword NONE.
+    unsafe { std::ptr::write_bytes(data, 0xFF, POOL_OFF) };
+    let empty = make_empty(host, device)?;
+    Some(Off { empty, counts, pool })
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
+    // LARP_RT=0: host ray tracing off on purpose (no positions' pool on the card, no structure
+    // builds), as below tier 1.1. For cards whose memory or CPU time the title's ray tracing costs
+    // too much (Arbor-mix ships with it off for the CPU time). The programs translated with host
+    // queries still run, against the empty top level ([`Off`]), below.
+    let rt_off = std::env::var("LARP_RT").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
     let host = host()?;
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.
@@ -237,6 +282,19 @@ fn make_ready() -> Option<Ready> {
         return None;
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
+    if rt_off {
+        let off = make_off(host, &device);
+        if off.is_some() {
+            tracing::warn!(
+                "host ray tracing: off by LARP_RT=0; no structures are built, the programs translated with host \
+                 queries trace an empty top level (every ray misses)"
+            );
+        } else {
+            tracing::warn!("host ray tracing: off by LARP_RT=0, and its empty top level could not be made");
+        }
+        let _ = OFF.set(off);
+        return None;
+    }
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;
     let size = pool_bytes();
@@ -1150,6 +1208,12 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     let _ = view;
     let ready = made();
     let Some(ready) = ready else {
+        if let Some(off) = off() {
+            // LARP_RT=0: the empty top level (a process-long buffer), every ray a miss.
+            count(hash, P_BOUND_EMPTY);
+            // SAFETY: live buffers.
+            return Some(unsafe { (off.empty.GetGPUVirtualAddress(), off.pool.GetGPUVirtualAddress()) });
+        }
         count(hash, P_DROPPED);
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -1670,10 +1734,10 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     let mut s = heap_slots();
     let s = s.get_or_insert_with(Slots::default);
     let shown = s.built.get(&title).cloned().or_else(|| {
-        made().map(|r| Shown {
-            resource: r.empty.clone(),
+        made().map(|r| &r.empty).or_else(|| off().map(|o| &o.empty)).map(|empty| Shown {
+            resource: empty.clone(),
             // SAFETY: a live buffer.
-            gpu: unsafe { r.empty.GetGPUVirtualAddress() },
+            gpu: unsafe { empty.GetGPUVirtualAddress() },
             span: None,
             holds: None,
         })
@@ -1794,6 +1858,22 @@ impl Drop for Remake {
 /// dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     if made().is_none() {
+        if off().is_some() {
+            // LARP_RT=0: every slot shows the empty top level; those made null before it was
+            // made (and still holding the title's structure view) are made now.
+            let unmade: Vec<(u64, u64)> = heap_slots()
+                .as_ref()
+                .map(|s| {
+                    s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, &(t, _))| (h, t)).collect()
+                })
+                .unwrap_or_default();
+            for (handle, title) in unmade {
+                if crate::descriptor::structure_view_at(handle) == Some(title) {
+                    crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+                }
+            }
+            return true;
+        }
         count(hash, P_DROPPED);
         return false;
     }
@@ -1886,13 +1966,17 @@ fn heap_counts() -> [u64; 7] {
 
 /// The pool's address ([`SLOT_POOL`]); `None` before [`Ready`] is made.
 pub(crate) fn pool() -> Option<u64> {
-    Some(made()?.copies.gpu)
+    match made() {
+        Some(r) => Some(r.copies.gpu),
+        // SAFETY: a live buffer.
+        None => off().map(|o| unsafe { o.pool.GetGPUVirtualAddress() }),
+    }
 }
 
 /// The host address of the sites' counters (`larp_shader::emit::sites::SLOT_RT_COUNTS`).
 pub(crate) fn counters() -> Option<u64> {
     // SAFETY: a live buffer.
-    made().map(|r| unsafe { r.counts.GetGPUVirtualAddress() })
+    made().map(|r| &r.counts).or_else(|| off().map(|o| &o.counts)).map(|c| unsafe { c.GetGPUVirtualAddress() })
 }
 
 /// A listed program bound with its walks (its translation without queries).
